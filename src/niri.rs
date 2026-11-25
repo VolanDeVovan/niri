@@ -2312,6 +2312,9 @@ impl State {
         });
 
         self.reload_output_config();
+        // TrueHDR settings are read at render time, and a still screen would otherwise never
+        // show them.
+        self.niri.queue_redraw_all();
     }
 
     pub fn refresh_ipc_outputs(&mut self) {
