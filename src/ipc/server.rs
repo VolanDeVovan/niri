@@ -456,6 +456,20 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             let casts = state.casts.casts.values().cloned().collect();
             Response::Casts(casts)
         }
+        Request::TrueHdr => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let statuses = state
+                    .backend
+                    .tty_checked()
+                    .map(|tty| tty.truehdr_status())
+                    .unwrap_or_default();
+                let _ = tx.send_blocking(statuses);
+            });
+            let result = rx.recv().await;
+            let statuses = result.map_err(|_| String::from("error getting TrueHDR state"))?;
+            Response::TrueHdr(statuses)
+        }
     };
 
     Ok(response)

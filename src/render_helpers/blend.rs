@@ -1239,7 +1239,7 @@ impl<R: Renderer> BlendSurfaceRenderElement<R> {
 /// extended-linear values are meaningless on an SDR framebuffer (channels above 1.0 clamp to full
 /// scale, blowing bright colors out to white), so SDR frames get the reference-white-anchored SDR
 /// encode from the shader instead of a passthrough.
-fn adjust_tex_program_for_content(
+pub(crate) fn adjust_tex_program_for_content(
     frame: &mut GlesFrame,
     content: ContentColor,
 ) -> Option<

@@ -119,6 +119,8 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// Request the TrueHDR (AI SDR→HDR) state of every connected output.
+    TrueHdr,
 }
 
 /// Reply from niri to client.
@@ -165,6 +167,10 @@ pub enum Response {
     OverviewState(Overview),
     /// Information about screencasts.
     Casts(Vec<Cast>),
+    /// TrueHDR state of every connected output.
+    ///
+    /// Map from output connector name to its state.
+    TrueHdr(HashMap<String, TrueHdrStatus>),
 }
 
 /// Overview information.
@@ -1127,6 +1133,126 @@ pub enum OutputAction {
         #[cfg_attr(feature = "clap", arg())]
         max_bpc: MaxBpc,
     },
+    /// Change the TrueHDR (AI SDR→HDR) settings.
+    ///
+    /// Options left out keep their current value.
+    #[cfg_attr(feature = "clap", command(name = "truehdr"))]
+    TrueHdr {
+        /// TrueHDR settings to change.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        truehdr: TrueHdrToSet,
+    },
+}
+
+/// When TrueHDR (NVIDIA's AI SDR→HDR conversion) processes an output.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub enum TrueHdrMode {
+    /// Never.
+    #[default]
+    Off,
+    /// While the focused window on the output is fullscreen and shows SDR content.
+    Fullscreen,
+    /// Always, except while a fullscreen window already shows HDR content.
+    Always,
+}
+
+impl FromStr for TrueHdrMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "off" => Ok(Self::Off),
+            "fullscreen" => Ok(Self::Fullscreen),
+            "always" => Ok(Self::Always),
+            _ => Err(r#"invalid TrueHDR mode, can be "off", "fullscreen" or "always""#),
+        }
+    }
+}
+
+/// TrueHDR settings to change. Fields left unset keep their current value.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct TrueHdrToSet {
+    /// When TrueHDR runs.
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub mode: Option<TrueHdrMode>,
+    /// Target peak luminance in cd/m², 400–2000.
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub peak_luminance: Option<u32>,
+    /// Contrast, 0–200 (100 is neutral).
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub contrast: Option<u32>,
+    /// Saturation, 0–200 (100 is neutral).
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub saturation: Option<u32>,
+    /// Average brightness (middle gray), 10–100 (50 is neutral).
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub middle_gray: Option<u32>,
+    /// AI debanding of 8-bit gradients.
+    #[cfg_attr(
+        feature = "clap",
+        arg(
+            long,
+            value_name = "ON|OFF",
+            action = clap::ArgAction::Set,
+            value_parser = clap::builder::BoolishValueParser::new(),
+            hide_possible_values = true,
+        )
+    )]
+    pub debanding: Option<bool>,
+}
+
+impl TrueHdrToSet {
+    /// Checks the value ranges the TrueHDR model accepts.
+    pub fn validate(&self) -> Result<(), String> {
+        let check = |name: &str, value: Option<u32>, min: u32, max: u32| match value {
+            Some(v) if !(min..=max).contains(&v) => {
+                Err(format!("{name} {v} is out of range {min}–{max}"))
+            }
+            _ => Ok(()),
+        };
+        check("peak-luminance", self.peak_luminance, 400, 2000)?;
+        check("contrast", self.contrast, 0, 200)?;
+        check("saturation", self.saturation, 0, 200)?;
+        check("middle-gray", self.middle_gray, 10, 100)?;
+        Ok(())
+    }
+}
+
+/// Effective TrueHDR settings of an output.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct TrueHdrSettings {
+    /// When TrueHDR runs.
+    pub mode: TrueHdrMode,
+    /// Target peak luminance in cd/m².
+    pub peak_luminance: u32,
+    /// Contrast, 0–200.
+    pub contrast: u32,
+    /// Saturation, 0–200.
+    pub saturation: u32,
+    /// Average brightness (middle gray), 10–100.
+    pub middle_gray: u32,
+    /// AI debanding of 8-bit gradients.
+    pub debanding: bool,
+}
+
+/// TrueHDR state of an output.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct TrueHdrStatus {
+    /// Effective settings: the config with transient changes applied.
+    pub settings: TrueHdrSettings,
+    /// Whether the output is configured and able to show HDR (an `hdr` node, HDR-capable sink).
+    pub hdr_capable: bool,
+    /// Whether TrueHDR processed the last frame of this output.
+    pub active: bool,
+    /// Why TrueHDR cannot run (SDK missing, CUDA failure), if it cannot.
+    pub error: Option<String>,
 }
 
 /// Output mode to set.
@@ -2078,6 +2204,7 @@ impl OutputAction {
     /// Validates some required constraints on the modeline and custom mode.
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            OutputAction::TrueHdr { truehdr } => truehdr.validate(),
             OutputAction::Modeline {
                 hdisplay,
                 hsync_start,

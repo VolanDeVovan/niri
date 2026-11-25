@@ -64,6 +64,8 @@ pub struct Output {
     #[knuffel(child)]
     pub hdr: Option<Hdr>,
     #[knuffel(child)]
+    pub truehdr: Option<TrueHdr>,
+    #[knuffel(child)]
     pub mode: Option<Mode>,
     #[knuffel(child)]
     pub modeline: Option<Modeline>,
@@ -109,6 +111,7 @@ impl Default for Output {
             position: None,
             max_bpc: None,
             hdr: None,
+            truehdr: None,
             mode: None,
             modeline: None,
             variable_refresh_rate: None,
@@ -241,6 +244,87 @@ pub struct Hdr {
     /// the display, and the luminances advertised to clients.
     #[knuffel(child, unwrap(argument))]
     pub peak_luminance: Option<FloatOrInt<1, 10000>>,
+}
+
+/// TrueHDR: NVIDIA's AI SDR→HDR conversion (the model behind RTX Video HDR) applied to what
+/// niri composites on an HDR output.
+///
+/// Needs the NVIDIA Video Effects SDK with the TrueHDR feature (see the wiki) and an output with
+/// an `hdr` node. Unset values use the model's defaults; the peak luminance defaults to the
+/// display's.
+#[derive(knuffel::Decode, Debug, Clone, Copy, PartialEq)]
+pub struct TrueHdr {
+    /// When TrueHDR runs. Defaults to "fullscreen".
+    #[knuffel(property, str, default = niri_ipc::TrueHdrMode::Fullscreen)]
+    pub mode: niri_ipc::TrueHdrMode,
+    /// Target peak luminance in cd/m², 400–2000.
+    #[knuffel(child, unwrap(argument))]
+    pub peak_luminance: Option<FloatOrInt<400, 2000>>,
+    /// Contrast, 0–200 (100 is neutral).
+    #[knuffel(child, unwrap(argument))]
+    pub contrast: Option<FloatOrInt<0, 200>>,
+    /// Saturation, 0–200 (100 is neutral).
+    #[knuffel(child, unwrap(argument))]
+    pub saturation: Option<FloatOrInt<0, 200>>,
+    /// Average brightness (middle gray), 10–100 (50 is neutral).
+    #[knuffel(child, unwrap(argument))]
+    pub middle_gray: Option<FloatOrInt<10, 100>>,
+    /// AI debanding of 8-bit gradients. On by default.
+    #[knuffel(child, unwrap(argument))]
+    pub debanding: Option<bool>,
+}
+
+impl Default for TrueHdr {
+    fn default() -> Self {
+        Self {
+            mode: niri_ipc::TrueHdrMode::Off,
+            peak_luminance: None,
+            contrast: None,
+            saturation: None,
+            middle_gray: None,
+            debanding: None,
+        }
+    }
+}
+
+impl TrueHdr {
+    /// The effective settings, with `display_peak` (cd/m²) as the default target peak.
+    pub fn settings(&self, display_peak: f64) -> niri_ipc::TrueHdrSettings {
+        let int = |v: Option<f64>, default: u32| v.map_or(default, |v| v.round() as u32);
+        niri_ipc::TrueHdrSettings {
+            mode: self.mode,
+            peak_luminance: int(
+                self.peak_luminance.map(|v| v.0),
+                display_peak.clamp(400., 2000.).round() as u32,
+            ),
+            contrast: int(self.contrast.map(|v| v.0), 100),
+            saturation: int(self.saturation.map(|v| v.0), 100),
+            middle_gray: int(self.middle_gray.map(|v| v.0), 50),
+            debanding: self.debanding.unwrap_or(true),
+        }
+    }
+
+    /// Applies a transient change from IPC.
+    pub fn apply(&mut self, change: niri_ipc::TrueHdrToSet) {
+        if let Some(mode) = change.mode {
+            self.mode = mode;
+        }
+        if let Some(v) = change.peak_luminance {
+            self.peak_luminance = Some(FloatOrInt(f64::from(v)));
+        }
+        if let Some(v) = change.contrast {
+            self.contrast = Some(FloatOrInt(f64::from(v)));
+        }
+        if let Some(v) = change.saturation {
+            self.saturation = Some(FloatOrInt(f64::from(v)));
+        }
+        if let Some(v) = change.middle_gray {
+            self.middle_gray = Some(FloatOrInt(f64::from(v)));
+        }
+        if let Some(v) = change.debanding {
+            self.debanding = Some(v);
+        }
+    }
 }
 
 /// When HDR engages on an `hdr`-enabled output.

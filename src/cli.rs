@@ -112,6 +112,11 @@ pub enum Msg {
     OverviewState,
     /// List screencasts.
     Casts,
+    /// Print the TrueHDR (AI SDR→HDR) state of every output.
+    ///
+    /// Change it with `niri msg output <OUTPUT> truehdr`.
+    #[command(name = "truehdr")]
+    TrueHdr,
     /// Send a raw JSON request to the compositor, reading from stdin.
     RawRequest,
 }

@@ -49,6 +49,7 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
         Msg::RequestError => Request::ReturnError,
         Msg::OverviewState => Request::OverviewState,
         Msg::Casts => Request::Casts,
+        Msg::TrueHdr => Request::TrueHdr,
         Msg::RawRequest => {
             let mut buf = Vec::new();
             let mut stdin = std::io::stdin().lock();
@@ -542,6 +543,43 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                 println!("Overview is open.");
             } else {
                 println!("Overview is closed.");
+            }
+        }
+        Msg::TrueHdr => {
+            let Response::TrueHdr(statuses) = response else {
+                bail!("unexpected response: expected TrueHdr, got {response:?}");
+            };
+
+            if json {
+                let statuses =
+                    serde_json::to_string(&statuses).context("error formatting response")?;
+                println!("{statuses}");
+                return Ok(());
+            }
+
+            let mut statuses: Vec<_> = statuses.into_iter().collect();
+            statuses.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (connector, status) in statuses {
+                let s = status.settings;
+                let state = if status.active {
+                    "active"
+                } else if !status.hdr_capable {
+                    "output not in HDR"
+                } else {
+                    "idle"
+                };
+                println!("{connector}: {:?} ({state})", s.mode);
+                println!(
+                    "  peak {} cd/m², contrast {}, saturation {}, middle gray {}, debanding {}",
+                    s.peak_luminance,
+                    s.contrast,
+                    s.saturation,
+                    s.middle_gray,
+                    if s.debanding { "on" } else { "off" },
+                );
+                if let Some(error) = status.error {
+                    println!("  error: {error}");
+                }
             }
         }
         Msg::Casts => {

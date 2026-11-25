@@ -430,6 +430,14 @@ struct Surface {
     pending_gamma_change: Option<Option<Vec<u16>>>,
     /// Whether the unsupported post-blend encode offload was already logged.
     post_blend_unsupported_logged: bool,
+    /// TrueHDR engine, kept while TrueHDR is configured on for this output so that toggling
+    /// fullscreen doesn't reload the model.
+    truehdr: Option<crate::truehdr::Engine>,
+    /// Whether TrueHDR processed the last rendered frame.
+    truehdr_active: bool,
+    /// Why TrueHDR failed, and the settings it failed with. It is not retried until the
+    /// settings change.
+    truehdr_error: Option<(String, niri_ipc::TrueHdrSettings)>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -1940,6 +1948,9 @@ impl Tty {
             gamma_props,
             pending_gamma_change: None,
             post_blend_unsupported_logged: false,
+            truehdr: None,
+            truehdr_active: false,
+            truehdr_error: None,
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -2308,6 +2319,40 @@ impl Tty {
             .map(|_| self.primary_render_node)
     }
 
+    /// TrueHDR state of every connected output, for IPC.
+    pub fn truehdr_status(&self) -> HashMap<String, niri_ipc::TrueHdrStatus> {
+        let config = self.config.borrow();
+        let mut statuses = HashMap::new();
+        for device in self.devices.values() {
+            for surface in device.surfaces.values() {
+                let output_config = config.outputs.find(&surface.name);
+                let hdr_config = output_config.and_then(|o| o.hdr.as_ref());
+                let edid_hdr = surface
+                    .edid_hdr
+                    .with_peak_luminance(hdr_config.and_then(|h| h.peak_luminance).map(|v| v.0));
+                let peak = blend::output_peak_luminance(
+                    true,
+                    DEFAULT_REFERENCE_LUMINANCE,
+                    edid_hdr.max_luminance,
+                );
+                let settings = output_config
+                    .and_then(|o| o.truehdr)
+                    .unwrap_or_default()
+                    .settings(peak);
+                statuses.insert(
+                    surface.name.connector.clone(),
+                    niri_ipc::TrueHdrStatus {
+                        settings,
+                        hdr_capable: hdr_config.is_some() && surface.hdr_supported,
+                        active: surface.truehdr_active,
+                        error: surface.truehdr_error.as_ref().map(|(err, _)| err.clone()),
+                    },
+                );
+            }
+        }
+        statuses
+    }
+
     pub fn render(
         &mut self,
         niri: &mut Niri,
@@ -2460,6 +2505,38 @@ impl Tty {
         let transforms =
             niri.scanout_color_transforms(output, blend_hdr, scanout_ref_lum, peak_luminance);
 
+        // TrueHDR only makes sense on an output that is in HDR, which in practice means
+        // `hdr mode="on"` (in auto mode the output only is while HDR content is fullscreen, and
+        // that is exactly when TrueHDR stands aside).
+        let truehdr_settings = self
+            .config
+            .borrow()
+            .outputs
+            .find(&surface.name)
+            .and_then(|o| o.truehdr)
+            .filter(|_| blend_hdr)
+            .map(|t| t.settings(peak_luminance));
+        let truehdr_wanted = truehdr_settings.is_some_and(|settings| {
+            let sdr_content = niri.output_hdr_image_description(output).is_none();
+            match settings.mode {
+                niri_ipc::TrueHdrMode::Off => false,
+                niri_ipc::TrueHdrMode::Always => sdr_content,
+                niri_ipc::TrueHdrMode::Fullscreen => {
+                    sdr_content && niri.output_has_fullscreen_window(output)
+                }
+            }
+        });
+        if truehdr_settings.is_none_or(|s| s.mode == niri_ipc::TrueHdrMode::Off) {
+            surface.truehdr = None;
+        }
+        if surface
+            .truehdr_error
+            .as_ref()
+            .is_some_and(|(_, failed)| Some(*failed) != truehdr_settings)
+        {
+            surface.truehdr_error = None;
+        }
+
         // Planes whose color pipelines can't apply the PQ encode (nvidia's always end in linear
         // light) can still scan out a single fullscreen surface by moving the encode behind
         // blending, onto the CRTC gamma LUT. The compositor owns the gamma LUT while this is
@@ -2549,6 +2626,37 @@ impl Tty {
         if niri.debug_draw_damage {
             let output_state = niri.output_state.get_mut(output).unwrap();
             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
+        }
+
+        // TrueHDR replaces the frame with its HDR conversion of the SDR rendering. The SDR pass's
+        // element states stand in for the real frame's when deciding which surfaces were shown.
+        surface.truehdr_active = false;
+        let mut truehdr_states = None;
+        if let Some(settings) = truehdr_settings.filter(|_| truehdr_wanted) {
+            if surface.truehdr_error.is_none() {
+                match render_truehdr(
+                    &mut surface.truehdr,
+                    &mut renderer,
+                    output,
+                    &elements,
+                    &settings,
+                    reference_luminance,
+                ) {
+                    Ok((element, states)) => {
+                        elements = vec![crate::niri::OutputRenderElements::TrueHdr(element)];
+                        truehdr_states = Some(states);
+                        surface.truehdr_active = true;
+                    }
+                    Err(err) => {
+                        warn!(
+                            connector = surface.name.connector,
+                            "TrueHDR disabled until its settings change: {err:#}"
+                        );
+                        surface.truehdr = None;
+                        surface.truehdr_error = Some((format!("{err:#}"), settings));
+                    }
+                }
+            }
         }
 
         // Overlay planes are disabled by default as they cause weird performance issues on my
@@ -2701,14 +2809,14 @@ impl Tty {
                     }
                 }
 
-                niri.update_primary_scanout_output(output, &res.states);
+                let states = truehdr_states.as_ref().unwrap_or(&res.states);
+                niri.update_primary_scanout_output(output, states);
                 if let Some(dmabuf_feedback) = surface.dmabuf_feedback.as_ref() {
-                    niri.send_dmabuf_feedbacks(output, dmabuf_feedback, &res.states);
+                    niri.send_dmabuf_feedbacks(output, dmabuf_feedback, states);
                 }
 
                 if !res.is_empty {
-                    let presentation_feedbacks =
-                        niri.take_presentation_feedbacks(output, &res.states);
+                    let presentation_feedbacks = niri.take_presentation_feedbacks(output, states);
                     let data = (presentation_feedbacks, target_presentation_time);
 
                     if !completion_fences.is_empty() {
@@ -4812,4 +4920,41 @@ mod tests {
             calculate_mode_cvt(width, height, 60.0);
         }
     }
+}
+
+/// Runs TrueHDR on an output's elements, (re)creating its engine when the output size, scale or
+/// debanding setting changed.
+fn render_truehdr<'r>(
+    engine: &mut Option<crate::truehdr::Engine>,
+    renderer: &mut TtyRenderer<'r>,
+    output: &Output,
+    elements: &[crate::niri::OutputRenderElements<TtyRenderer<'r>>],
+    settings: &niri_ipc::TrueHdrSettings,
+    reference_luminance: f64,
+) -> anyhow::Result<(
+    crate::truehdr::TrueHdrElement,
+    smithay::backend::renderer::element::RenderElementStates,
+)> {
+    let mode = output.current_mode().context("output has no mode")?;
+    let size = output.current_transform().transform_size(mode.size);
+    let scale = smithay::utils::Scale::from(output.current_scale().fractional_scale());
+    if !engine
+        .as_ref()
+        .is_some_and(|engine| engine.fits(size, scale, settings.debanding))
+    {
+        // Free the old textures and effect before allocating new ones.
+        *engine = None;
+        *engine = Some(crate::truehdr::Engine::new(
+            renderer,
+            size,
+            scale,
+            settings.debanding,
+        )?);
+    }
+    engine.as_mut().unwrap().render(
+        renderer,
+        elements,
+        settings,
+        reference_luminance.round() as u32,
+    )
 }
