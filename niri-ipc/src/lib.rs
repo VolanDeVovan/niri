@@ -1204,6 +1204,12 @@ pub struct TrueHdrToSet {
         )
     )]
     pub debanding: Option<bool>,
+    /// Reset peak luminance, contrast, saturation, middle gray and debanding to their defaults
+    /// (the display's peak luminance, neutral tuning) before applying the other options. The
+    /// mode is kept.
+    #[cfg_attr(feature = "clap", arg(long))]
+    #[serde(default)]
+    pub reset: bool,
 }
 
 impl TrueHdrToSet {

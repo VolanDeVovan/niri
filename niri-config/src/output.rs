@@ -306,6 +306,12 @@ impl TrueHdr {
 
     /// Applies a transient change from IPC.
     pub fn apply(&mut self, change: niri_ipc::TrueHdrToSet) {
+        if change.reset {
+            *self = Self {
+                mode: self.mode,
+                ..Self::default()
+            };
+        }
         if let Some(mode) = change.mode {
             self.mode = mode;
         }
