@@ -39,6 +39,21 @@ static GLOBAL: tracy_client::ProfiledAllocator<std::alloc::System> =
     tracy_client::ProfiledAllocator::new(std::alloc::System, 100);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The CUDA shim directory (see niri::truehdr) only needs to be on the library path of niri
+    // itself: the dynamic loader read LD_LIBRARY_PATH at startup, so dropping it here keeps it
+    // out of everything niri spawns.
+    if let Some(shim) = env::var_os("NIRI_TRUEHDR_CUDA_SHIM") {
+        if let Some(paths) = env::var_os("LD_LIBRARY_PATH") {
+            let rest: Vec<_> = env::split_paths(&paths).filter(|p| p.as_os_str() != shim).collect();
+            if rest.is_empty() {
+                env::remove_var("LD_LIBRARY_PATH");
+            } else if let Ok(joined) = env::join_paths(rest) {
+                env::set_var("LD_LIBRARY_PATH", joined);
+            }
+        }
+        env::remove_var("NIRI_TRUEHDR_CUDA_SHIM");
+    }
+
     // Set backtrace defaults if not set.
     if env::var_os("RUST_BACKTRACE").is_none() {
         env::set_var("RUST_BACKTRACE", "1");

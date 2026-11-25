@@ -435,9 +435,9 @@ struct Surface {
     truehdr: Option<crate::truehdr::Engine>,
     /// Whether TrueHDR processed the last rendered frame.
     truehdr_active: bool,
-    /// Why TrueHDR failed, and the settings it failed with. It is not retried until the
-    /// settings change.
-    truehdr_error: Option<(String, niri_ipc::TrueHdrSettings)>,
+    /// Why TrueHDR last failed, with the settings it failed with and when. It is retried once
+    /// the settings change or [`TRUEHDR_RETRY`] has passed.
+    truehdr_error: Option<(String, niri_ipc::TrueHdrSettings, std::time::Instant)>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -2343,9 +2343,11 @@ impl Tty {
                     surface.name.connector.clone(),
                     niri_ipc::TrueHdrStatus {
                         settings,
-                        hdr_capable: hdr_config.is_some() && surface.hdr_supported,
+                        // TrueHDR needs the output in HDR all the time: `hdr mode="on"`.
+                        hdr_capable: hdr_config.is_some_and(|h| h.mode == HdrMode::On)
+                            && surface.hdr_supported,
                         active: surface.truehdr_active,
-                        error: surface.truehdr_error.as_ref().map(|(err, _)| err.clone()),
+                        error: surface.truehdr_error.as_ref().map(|(err, ..)| err.clone()),
                     },
                 );
             }
@@ -2526,16 +2528,14 @@ impl Tty {
                 }
             }
         });
-        if truehdr_settings.is_none_or(|s| s.mode == niri_ipc::TrueHdrMode::Off) {
-            surface.truehdr = None;
-        }
-        if surface
-            .truehdr_error
-            .as_ref()
-            .is_some_and(|(_, failed)| Some(*failed) != truehdr_settings)
-        {
-            surface.truehdr_error = None;
-        }
+        // Released below, once the renderer (and so the GL context) is at hand.
+        let release_truehdr =
+            truehdr_settings.is_none_or(|s| s.mode == niri_ipc::TrueHdrMode::Off);
+        // Failures are often transient (a CUDA allocation during a game's loading spike), so
+        // retry after a while, and right away when the settings change.
+        let truehdr_retry = surface.truehdr_error.as_ref().is_none_or(|(_, failed, when)| {
+            Some(*failed) != truehdr_settings || when.elapsed() >= TRUEHDR_RETRY
+        });
 
         // Planes whose color pipelines can't apply the PQ encode (nvidia's always end in linear
         // light) can still scan out a single fullscreen surface by moving the encode behind
@@ -2614,6 +2614,12 @@ impl Tty {
             }
         };
 
+        if release_truehdr {
+            if let Some(engine) = surface.truehdr.take() {
+                engine.release(&mut renderer);
+            }
+        }
+
         // Render the elements.
         let ctx = RenderCtx {
             renderer: &mut renderer,
@@ -2628,33 +2634,44 @@ impl Tty {
             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
         }
 
-        // TrueHDR replaces the frame with its HDR conversion of the SDR rendering. The SDR pass's
-        // element states stand in for the real frame's when deciding which surfaces were shown.
+        // TrueHDR replaces the frame with its HDR conversion of the SDR rendering. The pointer
+        // stays out of that pass and goes on top of the result, so moving it doesn't re-run the
+        // model and it can still use the cursor plane. The SDR pass's element states stand in
+        // for the real frame's when deciding which surfaces were shown.
         surface.truehdr_active = false;
         let mut truehdr_states = None;
-        if let Some(settings) = truehdr_settings.filter(|_| truehdr_wanted) {
-            if surface.truehdr_error.is_none() {
-                match render_truehdr(
-                    &mut surface.truehdr,
-                    &mut renderer,
-                    output,
-                    &elements,
-                    &settings,
-                    reference_luminance,
-                ) {
-                    Ok((element, states)) => {
-                        elements = vec![crate::niri::OutputRenderElements::TrueHdr(element)];
-                        truehdr_states = Some(states);
-                        surface.truehdr_active = true;
+        if let Some(settings) = truehdr_settings.filter(|_| truehdr_wanted && truehdr_retry) {
+            let (pointer, scene): (Vec<_>, Vec<_>) = elements
+                .into_iter()
+                .partition(|elem| matches!(elem, crate::niri::OutputRenderElements::Pointer(_)));
+            match render_truehdr(
+                &mut surface.truehdr,
+                &mut renderer,
+                output,
+                &scene,
+                &settings,
+                reference_luminance,
+            ) {
+                Ok((element, states)) => {
+                    elements = pointer;
+                    elements.push(crate::niri::OutputRenderElements::TrueHdr(element));
+                    truehdr_states = Some(states);
+                    surface.truehdr_active = true;
+                    surface.truehdr_error = None;
+                }
+                Err(err) => {
+                    warn!(
+                        connector = surface.name.connector,
+                        "TrueHDR failed, retrying in {}s or on a settings change: {err:#}",
+                        TRUEHDR_RETRY.as_secs()
+                    );
+                    if let Some(engine) = surface.truehdr.take() {
+                        engine.release(&mut renderer);
                     }
-                    Err(err) => {
-                        warn!(
-                            connector = surface.name.connector,
-                            "TrueHDR disabled until its settings change: {err:#}"
-                        );
-                        surface.truehdr = None;
-                        surface.truehdr_error = Some((format!("{err:#}"), settings));
-                    }
+                    surface.truehdr_error =
+                        Some((format!("{err:#}"), settings, std::time::Instant::now()));
+                    elements = pointer;
+                    elements.extend(scene);
                 }
             }
         }
@@ -2809,7 +2826,22 @@ impl Tty {
                     }
                 }
 
-                let states = truehdr_states.as_ref().unwrap_or(&res.states);
+                // With TrueHDR the scene's states come from its SDR pass; the pointer's (drawn
+                // on top of the result) from the real frame.
+                let merged;
+                let states = match truehdr_states {
+                    Some(mut sdr) => {
+                        sdr.states.extend(
+                            res.states
+                                .states
+                                .iter()
+                                .map(|(id, state)| (id.clone(), *state)),
+                        );
+                        merged = sdr;
+                        &merged
+                    }
+                    None => &res.states,
+                };
                 niri.update_primary_scanout_output(output, states);
                 if let Some(dmabuf_feedback) = surface.dmabuf_feedback.as_ref() {
                     niri.send_dmabuf_feedbacks(output, dmabuf_feedback, states);
@@ -4922,6 +4954,9 @@ mod tests {
     }
 }
 
+/// How long TrueHDR stays off on an output after a failure, unless its settings change.
+const TRUEHDR_RETRY: Duration = Duration::from_secs(10);
+
 /// Runs TrueHDR on an output's elements, (re)creating its engine when the output size, scale or
 /// debanding setting changed.
 fn render_truehdr<'r>(
@@ -4943,7 +4978,9 @@ fn render_truehdr<'r>(
         .is_some_and(|engine| engine.fits(size, scale, settings.debanding))
     {
         // Free the old textures and effect before allocating new ones.
-        *engine = None;
+        if let Some(old) = engine.take() {
+            old.release(renderer);
+        }
         *engine = Some(crate::truehdr::Engine::new(
             renderer,
             size,

@@ -5,6 +5,7 @@
 //! of the process.
 
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
@@ -139,7 +140,9 @@ pub struct Sdk {
     /// destroyed, every other effect can be created and destroyed freely.
     _anchor: VfxHandle,
     _anchor_images: [*mut NvCvImage; 2],
-    _libs: Vec<Library>,
+    /// Never unloaded, not even when loading fails halfway: the SDK's logger callback and
+    /// NGX's own state would otherwise point into unmapped code.
+    _libs: ManuallyDrop<Vec<Library>>,
 }
 
 // The pointers are only used from the main (render) thread; the CUDA stream and effect handles
@@ -225,7 +228,7 @@ impl Sdk {
             root.display()
         );
 
-        let mut libs = Vec::new();
+        let mut libs = ManuallyDrop::new(Vec::new());
 
         // Dependencies the SDK finds through the system library path, which NixOS doesn't have.
         // Loaded first with RTLD_GLOBAL, they satisfy the SDK's DT_NEEDED entries by soname.
@@ -318,7 +321,7 @@ impl Sdk {
             stream: ptr::null_mut(),
             _anchor: ptr::null_mut(),
             _anchor_images: [ptr::null_mut(); 2],
-            _libs: Vec::new(),
+            _libs: ManuallyDrop::new(Vec::new()),
         };
 
         // Use the CUDA device that drives the current GL context.
@@ -334,8 +337,10 @@ impl Sdk {
         sdk.cuda((sdk.cuda_stream_create)(&mut stream), "cudaStreamCreate")?;
         sdk.stream = stream;
 
+        // On failure the half-built anchor is leaked rather than destroyed: destroying the only
+        // NGX effect is exactly the shutdown that crashes.
         let (anchor, images) = sdk
-            .create_effect(16, 16, true)
+            .create_effect_inner(16, 16, true, false)
             .context("error creating the NGX anchor effect")?;
         sdk._anchor = anchor;
         sdk._anchor_images = images;
@@ -367,6 +372,16 @@ impl Sdk {
         width: u32,
         height: u32,
         debanding: bool,
+    ) -> anyhow::Result<(VfxHandle, [*mut NvCvImage; 2])> {
+        self.create_effect_inner(width, height, debanding, true)
+    }
+
+    fn create_effect_inner(
+        &self,
+        width: u32,
+        height: u32,
+        debanding: bool,
+        destroy_on_error: bool,
     ) -> anyhow::Result<(VfxHandle, [*mut NvCvImage; 2])> {
         let mut input = ptr::null_mut();
         let mut output = ptr::null_mut();
@@ -423,6 +438,9 @@ impl Sdk {
             })()
         };
         if let Err(err) = res {
+            if !destroy_on_error {
+                return Err(err);
+            }
             unsafe {
                 if !fx.is_null() {
                     (self.vfx_destroy_effect)(fx);

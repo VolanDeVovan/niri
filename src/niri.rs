@@ -2631,20 +2631,20 @@ impl Niri {
     /// The whole surface tree is searched, not just the toplevel surface: winewayland (Proton)
     /// presents Vulkan content on a subsurface of the toplevel and attaches the HDR image
     /// description there.
-    /// Whether the active window on this output is fullscreen.
-    pub fn output_has_fullscreen_window(&self, output: &Output) -> bool {
-        self.layout
-            .monitor_for_output(output)
-            .and_then(|monitor| monitor.active_window())
-            .is_some_and(|window| window.sizing_mode().is_fullscreen())
-    }
-
     pub fn output_hdr_image_description(&self, output: &Output) -> Option<ImageDescription> {
         let window = self.layout.monitor_for_output(output)?.active_window()?;
         if !window.sizing_mode().is_fullscreen() {
             return None;
         }
         surface_tree_hdr_description(window.toplevel().wl_surface())
+    }
+
+    /// Whether the active window on this output is fullscreen.
+    pub fn output_has_fullscreen_window(&self, output: &Output) -> bool {
+        self.layout
+            .monitor_for_output(output)
+            .and_then(|monitor| monitor.active_window())
+            .is_some_and(|window| window.sizing_mode().is_fullscreen())
     }
 
     /// Whether the current cursor image is plain sRGB SDR content, i.e. safe to place on the

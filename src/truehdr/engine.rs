@@ -63,6 +63,8 @@ pub struct Engine {
     rendered: bool,
     id: Id,
     commit: CommitCounter,
+    /// Set once the CUDA and SDK resources are freed.
+    released: bool,
 }
 
 impl Engine {
@@ -163,6 +165,7 @@ impl Engine {
                     rendered: false,
                     id: Id::new(),
                     commit: CommitCounter::default(),
+                    released: false,
                 })
             }
         })
@@ -295,7 +298,9 @@ impl Engine {
                 ),
                 "copying the SDR frame",
             )?;
-            sdk.nvcv((sdk.vfx_run)(self.fx, 1), "NvVFX_Run")?;
+            // Synchronous, so that failures surface here rather than in a later frame; all
+            // the work is queued on our stream either way.
+            sdk.nvcv((sdk.vfx_run)(self.fx, 0), "NvVFX_Run")?;
             sdk.nvcv(
                 (sdk.image_transfer)(output, self.half, 1., sdk.stream, ptr::null_mut()),
                 "converting to half float",
@@ -319,20 +324,53 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
+impl Engine {
+    /// Frees the CUDA registrations and the effect with the GL context current, which CUDA's
+    /// GL interop requires for unregistering.
+    pub fn release(mut self, renderer: &mut TtyRenderer) {
+        if let Some(gles) = renderer.as_gles_renderer() {
+            if let Err(err) = gles.with_context(|_| self.free()) {
+                warn!("TrueHDR: GL context error while releasing the engine: {err:?}");
+            }
+        }
+    }
+
+    fn free(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
         // Only reachable after the SDK loaded (Engine::new needs it).
         let Ok(sdk) = sdk::get() else { return };
         unsafe {
             // Nothing may still be using the buffers.
-            (sdk.cuda_stream_synchronize)(sdk.stream);
+            if let Err(err) = sdk.cuda((sdk.cuda_stream_synchronize)(sdk.stream), "sync") {
+                warn!("TrueHDR: {err:#}");
+            }
             for resource in self.resources {
-                (sdk.cuda_graphics_unregister_resource)(resource);
+                if let Err(err) = sdk.cuda(
+                    (sdk.cuda_graphics_unregister_resource)(resource),
+                    "unregistering a texture",
+                ) {
+                    warn!("TrueHDR: {err:#}");
+                }
             }
             (sdk.vfx_destroy_effect)(self.fx);
             for image in self.images.into_iter().chain([self.half]) {
                 (sdk.image_destroy)(image);
             }
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Normally released through Engine::release(). This fallback runs without the GL
+        // context made current (output unplugged, device removed), which is fine on a single
+        // GPU where niri's context stays current, and only logs otherwise.
+        if !self.released {
+            debug!("TrueHDR: engine dropped without release()");
+            self.free();
         }
     }
 }

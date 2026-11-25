@@ -133,7 +133,7 @@ impl<'render> RenderElement<TtyRenderer<'render>> for TrueHdrElement {
     ) -> Result<(), TtyRendererError<'render>> {
         let Some(frame) = frame.as_gles_frame() else {
             // TrueHDR only ever runs on the GLES renderer.
-            return Ok(());
+            return Err(TtyRendererError::VulkanUnsupported);
         };
         self.draw_gles(frame, src, dst, damage, opaque_regions)
             .map_err(Into::into)
