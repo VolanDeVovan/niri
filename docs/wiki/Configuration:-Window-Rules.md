@@ -56,6 +56,7 @@ window-rule {
     block-out-from "screencast"
     // block-out-from "screen-capture"
     variable-refresh-rate true
+    truehdr false
     default-column-display "tabbed"
     default-floating-position x=100 y=200 relative-to="bottom-left"
     scroll-factor 0.75
@@ -707,6 +708,21 @@ window-rule {
     match app-id="^mpv$"
 
     variable-refresh-rate true
+}
+```
+
+#### `truehdr`
+
+Overrides the output's TrueHDR mode while this window is the fullscreen window on view on that output.
+`false` keeps TrueHDR off, `true` runs it even when the output's mode is `off`.
+The rule follows what the output shows, not focus: moving focus to another monitor keeps it, switching to another window on the same output drops it.
+
+```kdl
+// SDR games under gamescope stay SDR.
+window-rule {
+    match app-id="^gamescope$"
+
+    truehdr false
 }
 ```
 

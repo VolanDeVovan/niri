@@ -123,6 +123,9 @@ pub struct ResolvedWindowRules {
     /// Whether to enable VRR on this window's primary output if it is on-demand.
     pub variable_refresh_rate: Option<bool>,
 
+    /// Override of the output's TrueHDR mode while this window is fullscreen on view.
+    pub truehdr: Option<bool>,
+
     /// Multiplier for all scroll events sent to this window.
     pub scroll_factor: Option<f64>,
 
@@ -318,6 +321,9 @@ impl ResolvedWindowRules {
                 }
                 if let Some(x) = rule.variable_refresh_rate {
                     resolved.variable_refresh_rate = Some(x);
+                }
+                if let Some(x) = rule.truehdr {
+                    resolved.truehdr = Some(x);
                 }
                 if let Some(x) = rule.scroll_factor {
                     resolved.scroll_factor = Some(x.0);

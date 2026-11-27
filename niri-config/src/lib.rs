@@ -1930,6 +1930,7 @@ mod tests {
                     block_minimize: None,
                     allow_tearing: None,
                     variable_refresh_rate: None,
+                    truehdr: None,
                     default_column_display: Some(
                         Tabbed,
                     ),

@@ -2518,19 +2518,24 @@ impl Tty {
             .and_then(|o| o.truehdr)
             .filter(|_| blend_hdr)
             .map(|t| t.settings(peak_luminance));
+        // The `truehdr` window rule of the fullscreen window on view overrides the mode.
+        let truehdr_rule = niri.output_fullscreen_truehdr_rule(output);
         let truehdr_wanted = truehdr_settings.is_some_and(|settings| {
             let sdr_content = niri.output_hdr_image_description(output).is_none();
-            match settings.mode {
-                niri_ipc::TrueHdrMode::Off => false,
-                niri_ipc::TrueHdrMode::Always => sdr_content,
-                niri_ipc::TrueHdrMode::Fullscreen => {
+            match (truehdr_rule, settings.mode) {
+                (Some(false), _) => false,
+                (Some(true), _) => sdr_content,
+                (None, niri_ipc::TrueHdrMode::Off) => false,
+                (None, niri_ipc::TrueHdrMode::Always) => sdr_content,
+                (None, niri_ipc::TrueHdrMode::Fullscreen) => {
                     sdr_content && niri.output_has_fullscreen_window(output)
                 }
             }
         });
-        // Released below, once the renderer (and so the GL context) is at hand.
-        let release_truehdr =
-            truehdr_settings.is_none_or(|s| s.mode == niri_ipc::TrueHdrMode::Off);
+        // Released below, once the renderer (and so the GL context) is at hand. A rule that
+        // only switches TrueHDR off keeps the engine: it is back the moment the window leaves.
+        let release_truehdr = truehdr_settings
+            .is_none_or(|s| s.mode == niri_ipc::TrueHdrMode::Off && truehdr_rule != Some(true));
         // Failures are often transient (a CUDA allocation during a game's loading spike), so
         // retry after a while, and right away when the settings change.
         let truehdr_retry = surface.truehdr_error.as_ref().is_none_or(|(_, failed, when)| {

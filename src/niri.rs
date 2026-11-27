@@ -2647,6 +2647,18 @@ impl Niri {
             .is_some_and(|window| window.sizing_mode().is_fullscreen())
     }
 
+    /// The `truehdr` window rule of the fullscreen window on view on this output, if any.
+    ///
+    /// Keyed on what the output shows, not on focus: a game left on view while the focus moves
+    /// to another monitor keeps its override.
+    pub fn output_fullscreen_truehdr_rule(&self, output: &Output) -> Option<bool> {
+        self.layout
+            .monitor_for_output(output)
+            .and_then(|monitor| monitor.active_window())
+            .filter(|window| window.sizing_mode().is_fullscreen())
+            .and_then(|window| window.rules().truehdr)
+    }
+
     /// Whether the current cursor image is plain sRGB SDR content, i.e. safe to place on the
     /// cursor plane of an HDR output after the CPU sRGB-to-PQ encode (which assumes sRGB).
     ///

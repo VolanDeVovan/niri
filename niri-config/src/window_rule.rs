@@ -77,6 +77,12 @@ pub struct WindowRule {
     pub allow_tearing: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub variable_refresh_rate: Option<bool>,
+    /// Override the output's TrueHDR mode while this window is the fullscreen window on view.
+    ///
+    /// `false` keeps TrueHDR off (e.g. games that should stay SDR), `true` runs it even when the
+    /// output's mode is `off`.
+    #[knuffel(child, unwrap(argument))]
+    pub truehdr: Option<bool>,
     #[knuffel(child, unwrap(argument, str))]
     pub default_column_display: Option<ColumnDisplay>,
     #[knuffel(child)]
