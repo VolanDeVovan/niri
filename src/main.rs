@@ -4,12 +4,13 @@ extern crate tracing;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::{env, mem};
 
+use anyhow::bail;
 use calloop::EventLoop;
 use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
@@ -21,7 +22,7 @@ use niri::dbus;
 use niri::ipc::client::handle_msg;
 use niri::niri::State;
 use niri::utils::spawning::{
-    spawn, spawn_sh, store_and_increase_nofile_rlimit, CHILD_DISPLAY, CHILD_ENV,
+    run_spawnserver, set_cloexec, store_and_increase_nofile_rlimit, CHILD_DISPLAY, CHILD_ENV,
     REMOVE_ENV_RUST_BACKTRACE, REMOVE_ENV_RUST_LIB_BACKTRACE,
 };
 use niri::utils::{cause_panic, version, watcher, xwayland, IS_SYSTEMD_SERVICE};
@@ -39,12 +40,27 @@ static GLOBAL: tracy_client::ProfiledAllocator<std::alloc::System> =
     tracy_client::ProfiledAllocator::new(std::alloc::System, 100);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::var_os("NOTIFY_SOCKET").is_some() {
+        IS_SYSTEMD_SERVICE.store(true, Ordering::Relaxed);
+    }
+
+    // Want minimal overhead for spawnserver, so handle this early on before any other work setting
+    // up the process is done.
+    if std::env::args_os()
+        .next()
+        .is_some_and(|a| a == "niri-spawnserver")
+    {
+        return run_spawnserver().map_err(Into::into);
+    }
+
     // The CUDA shim directory (see niri::truehdr) only needs to be on the library path of niri
     // itself: the dynamic loader read LD_LIBRARY_PATH at startup, so dropping it here keeps it
     // out of everything niri spawns.
     if let Some(shim) = env::var_os("NIRI_TRUEHDR_CUDA_SHIM") {
         if let Some(paths) = env::var_os("LD_LIBRARY_PATH") {
-            let rest: Vec<_> = env::split_paths(&paths).filter(|p| p.as_os_str() != shim).collect();
+            let rest: Vec<_> = env::split_paths(&paths)
+                .filter(|p| p.as_os_str() != shim)
+                .collect();
             if rest.is_empty() {
                 env::remove_var("LD_LIBRARY_PATH");
             } else if let Ok(joined) = env::join_paths(rest) {
@@ -73,10 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_ansi_sanitization(false)
         .init();
 
-    if env::var_os("NOTIFY_SOCKET").is_some() {
-        IS_SYSTEMD_SERVICE.store(true, Ordering::Relaxed);
-
-        #[cfg(not(feature = "systemd"))]
+    #[cfg(not(feature = "systemd"))]
+    if IS_SYSTEMD_SERVICE.load(Ordering::Relaxed) {
         warn!(
             "running as a systemd service, but systemd support is compiled out. \
              Are you sure you did not forget to set `--features systemd`?"
@@ -154,6 +168,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+
+    // Get NOTIFY_FD, remove it from environment, and mark the fd as CLOEXEC.
+    // This must happen before starting the spawnserver so it doesn't inherit the fd.
+    let notify_fd = notify_fd();
 
     // Needs to be done before starting Tracy, so that it applies to Tracy's threads.
     niri::utils::signals::block_early().unwrap();
@@ -264,21 +282,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         // Send ready notification to the NOTIFY_FD file descriptor.
-        if let Err(err) = notify_fd() {
-            warn!("error notifying fd: {err:?}");
+        if let Some(notify_fd) = notify_fd.transpose() {
+            if let Err(err) = notify_fd.and_then(|mut n| Ok(n.write_all(b"READY=1\n")?)) {
+                warn!("error notifying fd: {err:?}");
+            }
         }
+    } else {
+        drop(notify_fd);
     }
 
     watcher::setup(&mut state, &config_path, config_includes);
 
     // Spawn commands from cli and auto-start.
-    spawn(cli.command, None);
+    state.spawner.spawn(cli.command, None);
 
     for elem in spawn_at_startup {
-        spawn(elem.command, None);
+        state.spawner.spawn(elem.command, None);
     }
     for elem in spawn_sh_at_startup {
-        spawn_sh(elem.command, None);
+        state.spawner.spawn_sh(elem.command, None);
     }
 
     // Show the config error notification right away if needed.
@@ -387,16 +409,23 @@ fn config_path(cli_path: Option<PathBuf>) -> ConfigPath {
     }
 }
 
-fn notify_fd() -> anyhow::Result<()> {
-    let fd = match env::var("NOTIFY_FD") {
+fn notify_fd() -> anyhow::Result<Option<File>> {
+    let var = env::var("NOTIFY_FD");
+    env::remove_var("NOTIFY_FD");
+    let fd = match var {
         Ok(notify_fd) => notify_fd.parse()?,
-        Err(env::VarError::NotPresent) => return Ok(()),
+        Err(env::VarError::NotPresent) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    env::remove_var("NOTIFY_FD");
-    let mut notif = unsafe { File::from_raw_fd(fd) };
-    notif.write_all(b"READY=1\n")?;
-    Ok(())
+
+    let fd = if fd >= 0 {
+        unsafe { BorrowedFd::borrow_raw(fd) }
+    } else {
+        bail!("invalid NOTIFY_FD={fd}");
+    };
+    set_cloexec(fd)?;
+
+    Ok(Some(unsafe { File::from_raw_fd(fd.as_raw_fd()) }))
 }
 
 // The wayland-server crate has set_default_max_buffer_size() under a libwayland_1_23 feature, but

@@ -26,9 +26,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource as _};
 use smithay::utils::{Coordinate, Logical, Point, Rectangle, Size, Transform};
-use smithay::wayland::compositor::{
-    get_parent, send_surface_state, with_states, SubsurfaceCachedState, SurfaceData,
-};
+use smithay::wayland::compositor::{send_surface_state, with_states, SurfaceData};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::xdg::{
     ToplevelCachedState, ToplevelConfigure, ToplevelState, ToplevelSurface, XdgToplevelSurfaceData,
@@ -433,7 +431,7 @@ pub fn update_tiled_state(
     let should_tile = || {
         // Figure out if the client bound any decoration globals for this window. In this case,
         // the pending decoration mode will be set to something (we always set it upon binding the
-        // global and never reset to None).
+        // global).
         //
         // If the client bound a decoration global, use the mode that we negotiated. This way,
         // changing the decoration mode on the client at runtime will synchronize with the
@@ -560,12 +558,15 @@ pub fn show_screenshot_notification(image_path: Option<&Path>) -> anyhow::Result
     let conn = zbus::blocking::Connection::session()?;
 
     // Try to add the screenshot as an image if possible.
-    let mut image_url = None;
+    let mut hints = HashMap::from([
+        ("transient", zvariant::Value::Bool(true)),
+        ("urgency", zvariant::Value::U8(1)),
+    ]);
     if let Some(path) = image_path {
         match path.canonicalize() {
             Ok(path) => match glib::filename_to_uri(path, None) {
                 Ok(url) => {
-                    image_url = Some(url);
+                    hints.insert("image-path", zvariant::Value::Str(url.to_string().into()));
                 }
                 Err(err) => {
                     warn!("error converting screenshot path to file url: {err:?}");
@@ -587,50 +588,16 @@ pub fn show_screenshot_notification(image_path: Option<&Path>) -> anyhow::Result
         &(
             "niri",
             0u32,
-            image_url.as_ref().map(|url| url.as_str()).unwrap_or(""),
+            "niri",
             "Screenshot captured",
             "You can paste the image from the clipboard.",
             actions,
-            HashMap::from([
-                ("transient", zvariant::Value::Bool(true)),
-                ("urgency", zvariant::Value::U8(1)),
-            ]),
+            hints,
             -1,
         ),
     )?;
 
     Ok(())
-}
-
-/// Computes this surface's location relative to its toplevel wl_surface's geometry.
-///
-/// This function will go up the parent stack and add up the relative locations. Useful for
-/// transitive subsurfaces.
-pub fn get_surface_toplevel_coords(surface: &WlSurface) -> Point<i32, Logical> {
-    let mut offset = (0, 0).into();
-    let mut current = surface.clone();
-    while let Some(parent) = get_parent(&current) {
-        offset += with_states(&current, |states| {
-            states
-                .cached_state
-                .get::<SubsurfaceCachedState>()
-                .current()
-                .location
-        });
-        current = parent;
-    }
-
-    offset
-}
-
-pub fn get_surface_size(surface: &WlSurface) -> Size<i32, Logical> {
-    with_states(&surface, |states| {
-        states
-            .data_map
-            .get::<RendererSurfaceStateUserData>()
-            .and_then(|d| d.lock().unwrap().surface_size())
-            .unwrap_or_default()
-    })
 }
 
 #[inline(never)]

@@ -93,7 +93,6 @@ impl Xray {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn render<R: NiriRenderer>(
         &self,
         ctx: RenderCtx<R>,
